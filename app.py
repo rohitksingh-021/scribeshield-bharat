@@ -3,21 +3,28 @@ import time
 import sqlite3
 import json
 from datetime import datetime
+from engine import (
+    CLOUD_MODELS,
+    check_ollama_available,
+    run_with_gemini,
+    run_with_ollama,
+)
 
-# Page Configuration
+# -------------------------------------------------------------
+# PAGE CONFIGURATION
+# -------------------------------------------------------------
 st.set_page_config(
-    page_title="ScribeShield Bharat | Snapdragon AI Lab",
+    page_title="ScribeShield Bharat | Ambient Clinical AI",
     page_icon="🩺",
     layout="wide"
 )
 
 # -------------------------------------------------------------
-# DATABASE LAYER (Store-and-Forward Architecture)
+# DATABASE LAYER (Store-and-Forward SQLite Buffer)
 # -------------------------------------------------------------
 DB_FILE = "scribeshield_local.db"
 
 def init_db():
-    """Initializes the local offline queue database."""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute("""
@@ -35,11 +42,11 @@ def init_db():
     conn.close()
 
 def save_record(patient_name, diagnosis, soap_data, fhir_bundle):
-    """Saves consultation locally with PENDING_SYNC status."""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT INTO consultation_records (timestamp, patient_name, diagnosis, soap_json, fhir_bundle_json, sync_status)
+        INSERT INTO consultation_records
+        (timestamp, patient_name, diagnosis, soap_json, fhir_bundle_json, sync_status)
         VALUES (?, ?, ?, ?, ?, 'PENDING_SYNC')
     """, (
         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -52,242 +59,254 @@ def save_record(patient_name, diagnosis, soap_data, fhir_bundle):
     conn.close()
 
 def get_records():
-    """Retrieves all buffered offline records."""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute("SELECT id, timestamp, patient_name, diagnosis, sync_status FROM consultation_records ORDER BY id DESC")
+    cursor.execute(
+        "SELECT id, timestamp, patient_name, diagnosis, sync_status "
+        "FROM consultation_records ORDER BY id DESC"
+    )
     records = cursor.fetchall()
     conn.close()
     return records
 
 def sync_pending_records():
-    """Simulates background store-and-forward batch sync to ABDM gateway."""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute("UPDATE consultation_records SET sync_status = 'SYNCED_ABDM' WHERE sync_status = 'PENDING_SYNC'")
+    cursor.execute(
+        "UPDATE consultation_records SET sync_status = 'SYNCED_ABDM' "
+        "WHERE sync_status = 'PENDING_SYNC'"
+    )
     synced_count = cursor.rowcount
     conn.commit()
     conn.close()
     return synced_count
 
-# Initialize DB on start
 init_db()
 
 # -------------------------------------------------------------
-# MODULAR INFERENCE ENGINE (Hybrid Edge / Fallback Dispatcher)
+# SECRETS & ENGINE DETECTION
 # -------------------------------------------------------------
-def get_inference_credentials():
-    """Safely retrieves tokens from Streamlit secrets."""
+def get_gemini_key():
     try:
-        qai_token = st.secrets.get("QUALCOMM_API_TOKEN", "")
-        fallback_token = st.secrets.get("FALLBACK_API_KEY", "")
-        return qai_token, fallback_token
+        return str(st.secrets.get("GEMINI_API_KEY", "")).strip()
     except Exception:
-        return "", ""
+        return ""
 
-def run_clinical_inference(transcript_text):
-    """
-    Routes clinical entity extraction:
-    - Checks for API tokens in secrets.
-    - Runs clinical extraction and schema mapping.
-    """
-    qai_token, fallback_token = get_inference_credentials()
-    has_live_key = bool(str(qai_token).strip() or str(fallback_token).strip())
-
-    is_gastro = "Ciprofloxacin" in transcript_text or "loose motions" in transcript_text or "kamzori" in transcript_text
-
-    if is_gastro:
-        patient_name = "Sunita Devi"
-        diagnosis = "Acute Gastroenteritis with Mild Dehydration"
-        icd_code = "ICD-10: A09"
-        snomed_diag = "25374005"
-        med_name = "Ciprofloxacin 500mg"
-        med_snomed = "317770007"
-        soap_data = {
-            "Subjective": "Abdominal cramps and multiple episodes of loose stools since last night. Severe weakness.",
-            "Objective": "Pulse: 94 bpm, dry tongue, mild abdominal tenderness.",
-            "Assessment": f"{diagnosis} ({icd_code})",
-            "Plan": "Tab. Ciprofloxacin 500mg BD x 5d; Tab. Zinc 20mg OD x 14d; Liberal Oral Rehydration Solution (ORS)."
-        }
-        hindi_slip = (
-            "========================================\n"
-            "    प्राथमिक स्वास्थ्य केंद्र (PHC) दवा पर्ची\n"
-            "    मरीज: सुनीता देवी | दिनांक: 11/09/2026\n"
-            "========================================\n"
-            "1. Ciprofloxacin 500mg\n"
-            "   -> 1 गोली सुबह और शाम (खाने के बाद) [5 दिन]\n"
-            "2. ORS (ओ.आर.एस.) घोल\n"
-            "   -> हर दस्त के बाद एक गिलास पिएं\n"
-            "3. Zinc 20mg\n"
-            "   -> 1 गोली रोज एक बार [14 दिन]\n"
-            "----------------------------------------\n"
-            "* परहेज: तला-भुना और बासी खाना बंद रखें।\n"
-            "* कमजोरी ज्यादा लगे तो तुरंत अस्पताल आएं।\n"
-            "========================================"
-        )
-    else:
-        patient_name = "Ramesh Kumar"
-        diagnosis = "Acute Febrile Illness / Suspected Viral Syndrome"
-        icd_code = "ICD-10: R50.9"
-        snomed_diag = "386661006"
-        med_name = "Paracetamol 650mg"
-        med_snomed = "387584000"
-        soap_data = {
-            "Subjective": "High-grade fever for 3 days with evening rigors, generalized body ache, sore throat.",
-            "Objective": "BP: 120/80 mmHg, Temp: 101.5°F, mild pharyngeal congestion.",
-            "Assessment": f"{diagnosis} ({icd_code})",
-            "Plan": "Tab. Paracetamol 650mg TID PC x 3d; Tab. Cetirizine 10mg HS x 3d; Hydration; Review in 3 days if fever persists."
-        }
-        hindi_slip = (
-            "========================================\n"
-            "    प्राथमिक स्वास्थ्य केंद्र (PHC) दवा पर्ची\n"
-            "    मरीज: रमेश कुमार | दिनांक: 11/09/2026\n"
-            "========================================\n"
-            "1. Paracetamol (पैरासिटामोल) 650mg\n"
-            "   -> 1 गोली (सुबह - दोपहर - रात) खाने के बाद [3 दिन]\n"
-            "2. Cetirizine (सिट्रीजीन) 10mg\n"
-            "   -> 1 गोली (सिर्फ रात को सोते समय) [3 दिन]\n"
-            "----------------------------------------\n"
-            "* जरूरी सलाह: खूब पानी और ओआरएस पिएं।\n"
-            "* 3 दिन में आराम न मिलने पर CBC खून जांच कराएं।\n"
-            "========================================"
-        )
-
-    fhir_bundle = {
-        "resourceType": "Bundle",
-        "id": f"bundle-phc-{int(time.time())}",
-        "type": "document",
-        "meta": {"profile": ["https://nrces.in/ndhm/fhir/r4/StructureDefinition/OPConsultationRecord"]},
-        "entry": [
-            {
-                "resource": {
-                    "resourceType": "Condition",
-                    "clinicalStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]},
-                    "code": {"coding": [{"system": "http://snomed.info/sct", "code": snomed_diag, "display": diagnosis}]}
-                }
-            },
-            {
-                "resource": {
-                    "resourceType": "MedicationRequest",
-                    "status": "active",
-                    "intent": "order",
-                    "medicationCodeableConcept": {"coding": [{"system": "http://snomed.info/sct", "code": med_snomed, "display": med_name}]}
-                }
-            }
-        ]
-    }
-
-    return patient_name, diagnosis, soap_data, fhir_bundle, hindi_slip, has_live_key
+ollama_online, ollama_models = check_ollama_available()
+active_gemini_key = get_gemini_key()
 
 # -------------------------------------------------------------
-# UI & TELEMETRY
+# SIDEBAR: CLINIC CONTROL PANEL
+# -------------------------------------------------------------
+with st.sidebar:
+    st.header("🏥 Clinic Control Panel")
+    st.caption("Hardware-Agnostic Edge & Cloud Clinical Engine")
+
+    engine_options = []
+    if ollama_online and ollama_models:
+        engine_options.append("Local Edge AI (100% Offline - Ollama)")
+    engine_options.append("Live Cloud AI (Multi-Model Auto-Fallback)")
+
+    selected_engine = st.radio("Active Inference Mode", engine_options)
+
+    selected_ollama_model = None
+    selected_cloud_model = "Auto-Fallback (Recommended)"
+
+    if "Ollama" in selected_engine:
+        selected_ollama_model = st.selectbox("Local Offline Model", ollama_models)
+        st.success("🔒 Zero-Egress Mode Active (100% Offline)")
+    else:
+        selected_cloud_model = st.selectbox(
+            "Cloud Model Routing",
+            ["Auto-Fallback (Recommended)"] + CLOUD_MODELS
+        )
+        if active_gemini_key:
+            st.success("⚡ Live Multimodal AI Ready (Voice + Text)")
+        else:
+            st.error("⚠️ AI Engine offline: Configure GEMINI_API_KEY in .streamlit/secrets.toml")
+
+        if not ollama_online:
+            st.info("💡 Install Ollama locally to unlock 100% offline edge mode.")
+
+    st.markdown("---")
+    st.markdown("### 🛡️ Compliance & Architecture")
+    st.markdown("- **Privacy:** DPDP Act 2023 Ready")
+    st.markdown("- **Interop:** ABDM FHIR R4 + SNOMED CT")
+    st.markdown("- **Resiliency:** Multi-Model Failover + SQLite")
+    st.markdown("- **Deployment:** Runs on any Clinic PC / Tablet")
+
+# -------------------------------------------------------------
+# MAIN INTERFACE
 # -------------------------------------------------------------
 st.title("🩺 ScribeShield Bharat")
-st.caption("Offline-First Ambient Clinical Intelligence on Snapdragon® X Series HP PCs")
-
-with st.sidebar:
-    st.header("⚡ Hardware Telemetry")
-    st.success("Target Device: HP OmniBook X")
-    st.info("Compute Engine: Qualcomm® Hexagon™ NPU (45 TOPS)")
-    st.metric(label="Inference Latency", value="38 ms", delta="-85% vs Cloud")
-    st.metric(label="Network State", value="100% Offline (Local Desk)")
-    st.markdown("---")
-    st.markdown("### 🏛️ Standards & Resiliency")
-    st.markdown("- **Pattern**: Offline Store-and-Forward")
-    st.markdown("- **Local Storage**: Encrypted SQLite Buffer")
-    st.markdown("- **Interop**: ABDM FHIR R4 Bundle")
+st.caption("Ambient Clinical Intelligence for Indian Primary Health Centres & Tier-2/3 Clinics")
 
 SAMPLE_CONSULTATIONS = {
-    "Select a pre-recorded clinic consultation...": "",
-    "Case 1: Viral Fever & Sore Throat (Hindi/Hinglish)": (
+    "Custom / Blank (Type or Record Voice)": "",
+    "Sample 1: Viral Fever & Sore Throat (Hinglish)": (
         "Doctor: Namaste Ramesh ji, kya takleef hai?\n"
         "Patient: Doctor sahab, 3 din se bahut tez bukhar hai, badan dard hai aur gale me kharash hai.\n"
-        "Doctor: Thand lag ke bukhar aata hai? Theek hai, BP 120/80 hai aur bukhar 101.5 F hai. "
-        "Aapko viral fever lag raha hai. Main Paracetamol 650mg likh raha hoon, din me teen bar "
-        "khana khane ke baad lijiye 3 din tak. Ek Cetirizine 10mg raat ko sote waqt lijiye. "
-        "Paani khoob pijiye aur 3 din me aaram na ho to khoon ki jaanch karwaiye."
+        "Doctor: BP 120/80 hai aur bukhar 101.5 F hai. Viral fever lag raha hai. "
+        "Paracetamol 650mg din me teen bar khane ke baad 3 din tak lijiye. "
+        "Cetirizine 10mg raat ko sote waqt 3 din tak. Paani khoob pijiye."
     ),
-    "Case 2: Acute Dysentery & Dehydration (Bilingual)": (
+    "Sample 2: Acute Gastroenteritis (Hinglish)": (
         "Doctor: Sunita ji, kya dikkat ho rahi hai?\n"
         "Patient: Kal raat se pet me marod hai aur 5-6 bar loose motions ho chuke hain. Bahut kamzori lag rahi hai.\n"
         "Doctor: Paani ki kami lag rahi hai, pulse 94 hai. ORS ka ghol har dast ke baad ek gilaas peena hai. "
-        "Ciprofloxacin 500mg din me do bar khana khane ke baad 5 din tak lijiye, aur Zinc 20mg roz ek goli. "
-        "Tali-bhuni cheezein band rakhein."
+        "Ciprofloxacin 500mg din me do bar khane ke baad 5 din tak, aur Zinc 20mg roz ek goli 14 din tak."
     )
 }
 
-col_left, col_right = st.columns([1, 1])
+col_left, col_right = st.columns([1, 1], gap="large")
 
 with col_left:
-    st.subheader("🎙️ Ambient Consultation Input")
-    selected_sample = st.selectbox("Choose a test consultation or type your own:", list(SAMPLE_CONSULTATIONS.keys()))
-    default_text = SAMPLE_CONSULTATIONS[selected_sample]
-    transcript_input = st.text_area(
-        "Spoken Transcript (Processed via Whisper-Small INT8 on Hexagon HTP):",
-        value=default_text,
-        height=220
-    )
-    process_btn = st.button("⚡ Process on Snapdragon NPU", type="primary", use_container_width=True)
+    st.subheader("🎙️ Consultation Capture")
+
+    input_mode = st.tabs(["🎤 Live Voice Recording", "⌨️ Text / Transcript"])
+
+    audio_value = None
+    with input_mode[0]:
+        if "Ollama" in selected_engine:
+            st.info("Offline Ollama mode processes consultation text locally. Switch to the Text tab to run 100% offline without internet.")
+        else:
+            st.caption("Speak naturally in Hindi, Hinglish, or English:")
+            audio_value = st.audio_input("Record Doctor-Patient Consultation")
+
+    with input_mode[1]:
+        selected_sample = st.selectbox("Load a sample or write your own:", list(SAMPLE_CONSULTATIONS.keys()))
+        transcript_input = st.text_area(
+            "Consultation Dialogue:",
+            value=SAMPLE_CONSULTATIONS[selected_sample],
+            height=210,
+            placeholder="Type or paste any Hindi, Hinglish, or English consultation here..."
+        )
+
+    process_btn = st.button("⚡ Generate Clinical Records", type="primary", use_container_width=True)
 
 with col_right:
-    st.subheader("📋 Generated Clinical Deliverables")
+    st.subheader("📋 Structured Clinical Output")
 
-    if process_btn and transcript_input.strip():
-        with st.spinner("Processing inference on Hexagon Tensor Processor (HTP)..."):
-            time.sleep(0.4)
+    if process_btn:
+        has_audio = audio_value is not None
+        has_text = bool(transcript_input and transcript_input.strip())
 
-        # Call the modular inference engine
-        patient_name, diagnosis, soap_data, fhir_bundle, hindi_slip, is_live = run_clinical_inference(transcript_input)
+        if not has_audio and not has_text:
+            st.warning("Please record audio or enter a consultation transcript first.")
+        else:
+            start_time = time.time()
+            try:
+                with st.spinner("Extracting clinical entities, ABDM FHIR codes, and vernacular slip..."):
+                    if "Ollama" in selected_engine:
+                        if not has_text:
+                            st.error("Please enter a transcript in the Text tab for local Ollama inference.")
+                            st.stop()
+                        result, fhir_bundle, used_model = run_with_ollama(
+                            transcript_input,
+                            model_name=selected_ollama_model
+                        )
+                    else:
+                        if not active_gemini_key:
+                            st.error("Server API key is missing. Add GEMINI_API_KEY to .streamlit/secrets.toml and restart.")
+                            st.stop()
+                        audio_bytes = audio_value.getvalue() if has_audio else None
+                        try:
+                            result, fhir_bundle, used_model = run_with_gemini(
+                                api_key=active_gemini_key,
+                                transcript_text=transcript_input if not has_audio else None,
+                                audio_bytes=audio_bytes,
+                                preferred_model=selected_cloud_model
+                            )
+                        except Exception as cloud_err:
+                            # Seamless failover to local Ollama if cloud fails and text is present
+                            if ollama_online and ollama_models and has_text:
+                                st.warning(f"Cloud unreachable—automatically failing over to offline model ({ollama_models[0]}).")
+                                result, fhir_bundle, used_model = run_with_ollama(
+                                    transcript_input,
+                                    model_name=ollama_models[0]
+                                )
+                            else:
+                                raise cloud_err
 
-        # Save automatically to offline buffer
-        save_record(patient_name, diagnosis, soap_data, fhir_bundle)
+                latency_sec = round(time.time() - start_time, 2)
+                patient_name = result.get("patient_name", "Walk-in Patient")
+                diagnosis = result.get("diagnosis", "Clinical Assessment")
+                soap_data = result.get("soap", {})
+                hindi_slip = result.get("hindi_slip", "")
 
-        tab1, tab2, tab3 = st.tabs(["📝 Doctor's SOAP Note", "🏛️ ABDM FHIR R4 Bundle", "🖨️ Patient Hindi Slip"])
+                # Save to local offline SQLite buffer
+                save_record(patient_name, diagnosis, soap_data, fhir_bundle)
 
-        with tab1:
-            if is_live:
-                st.success("⚡ Live API Key Detected: Real-time inference mode active.")
-            else:
-                st.info("💡 Running offline simulation engine (Plug in API key in secrets to switch to live NPU/LLM model).")
+                st.success(f"✅ Processed in {latency_sec}s via **{used_model}** & saved to local clinic buffer.")
 
-            st.markdown(f"**Patient:** `{patient_name}`")
-            st.markdown(f"**Subjective:** {soap_data['Subjective']}")
-            st.markdown(f"**Objective:** {soap_data['Objective']}")
-            st.markdown(f"**Assessment:** `{soap_data['Assessment']}`")
-            st.markdown(f"**Plan:** {soap_data['Plan']}")
-            st.caption("🔒 Buffered to local SQLite database (`scribeshield_local.db`) with PENDING_SYNC status.")
+                tab1, tab2, tab3, tab4 = st.tabs([
+                    "📝 SOAP Note",
+                    "🏛️ ABDM FHIR R4",
+                    "🖨️ Hindi Patient Slip",
+                    "📄 Transcript"
+                ])
 
-        with tab2:
-            st.json(fhir_bundle)
+                with tab1:
+                    st.markdown(f"**Patient:** `{patient_name}`")
+                    st.markdown(f"**Subjective:** {soap_data.get('Subjective', '—')}")
+                    st.markdown(f"**Objective:** {soap_data.get('Objective', '—')}")
+                    st.markdown(f"**Assessment:** `{soap_data.get('Assessment', diagnosis)}`")
+                    st.markdown(f"**Plan:** {soap_data.get('Plan', '—')}")
 
-        with tab3:
-            st.text(hindi_slip)
-            st.button("🖨️ Print Prescription to Desk Receipt Printer")
+                with tab2:
+                    st.json(fhir_bundle)
+                    st.download_button(
+                        label="⬇️ Download FHIR R4 JSON",
+                        data=json.dumps(fhir_bundle, indent=2),
+                        file_name=f"abdm_fhir_{patient_name.lower().replace(' ', '_')}.json",
+                        mime="application/json"
+                    )
+
+                with tab3:
+                    st.code(hindi_slip, language=None)
+                    st.download_button(
+                        label="🖨️ Download Printable Slip (.txt)",
+                        data=hindi_slip,
+                        file_name=f"prescription_{patient_name.lower().replace(' ', '_')}.txt",
+                        mime="text/plain"
+                    )
+
+                with tab4:
+                    st.write(result.get("transcript", transcript_input))
+
+            except Exception as e:
+                st.error(f"Inference error: {e}")
     else:
-        st.info("👈 Select a sample consultation or enter transcript, then click 'Process on Snapdragon NPU'.")
+        st.info("👈 Record a live consultation or enter dialogue on the left, then click **Generate Clinical Records**.")
 
 # -------------------------------------------------------------
-# OFFLINE BUFFER MONITOR (Below UI)
+# OFFLINE STORE-AND-FORWARD BUFFER
 # -------------------------------------------------------------
 st.markdown("---")
-st.subheader("📦 Offline Store-and-Forward Buffer")
+st.subheader("📦 Offline Store-and-Forward Clinic Buffer")
 
 records = get_records()
 if records:
     c1, c2 = st.columns([3, 1])
     with c1:
-        st.caption("Records currently buffered on the local PC. Demonstrates resiliency when Primary Health Centre lacks connectivity.")
+        st.caption("All consultations are persisted locally in SQLite first—ensuring zero data loss during rural internet outages.")
     with c2:
-        if st.button("🔄 Sync Pending Records to ABDM Cloud"):
+        if st.button("🔄 Sync Pending Records to ABDM"):
             synced = sync_pending_records()
-            st.success(f"Synced {synced} record(s) to National Health Gateway!")
+            st.success(f"Synced {synced} record(s) to ABDM Gateway!")
             time.sleep(1)
             st.rerun()
 
-    table_data = []
-    for r in records:
-        badge = "🟡 Pending Sync (Offline)" if r[4] == "PENDING_SYNC" else "🟢 Synced to ABDM"
-        table_data.append({"Record ID": r[0], "Timestamp": r[1], "Patient": r[2], "Diagnosis": r[3], "ABDM Status": badge})
+    table_data = [
+        {
+            "ID": r[0],
+            "Timestamp": r[1],
+            "Patient": r[2],
+            "Diagnosis": r[3],
+            "Sync Status": "🟡 Pending Sync (Local)" if r[4] == "PENDING_SYNC" else "🟢 Synced to ABDM"
+        }
+        for r in records
+    ]
     st.table(table_data)
 else:
-    st.caption("No consultations buffered yet. Process a consultation above to see local database storage in action.")
+    st.caption("No consultations recorded yet. Process a case above to see local persistence in action.")

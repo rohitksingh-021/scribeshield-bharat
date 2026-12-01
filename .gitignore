@@ -1,6 +1,53 @@
-venv/
-__pycache__/
-*.pyc
-scribeshield_local.db
-.DS_Store
+# ==========================================
+# Secrets & Environment Variables (CRITICAL)
+# ==========================================
 .streamlit/secrets.toml
+.env
+.env.*
+
+# ==========================================
+# Python Virtual Environments
+# ==========================================
+venv/
+.venv/
+env/
+ENV/
+
+# ==========================================
+# Python Cache & Build Artifacts
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# ==========================================
+# Local SQLite Databases & Clinic Buffers
+# ==========================================
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# ==========================================
+# Generated Decks, PDFs & Temp Exports
+# ==========================================
+*.pptx
+*.pdf
+*.wav
+*.mp3
+*.log
+
+# ==========================================
+# IDE & Operating System Files
+# ==========================================
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
