@@ -5,9 +5,12 @@ import json
 from datetime import datetime
 from engine import (
     CLOUD_MODELS,
+    WHISPER_MODELS,
     check_ollama_available,
+    check_whisper_available,
     run_with_gemini,
     run_with_ollama,
+    run_offline_voice_pipeline,
 )
 
 # -------------------------------------------------------------
@@ -93,7 +96,14 @@ def get_gemini_key():
         return ""
 
 ollama_online, ollama_models = check_ollama_available()
+whisper_ready = check_whisper_available()
 active_gemini_key = get_gemini_key()
+
+LANGUAGE_OPTIONS = {
+    "Auto-Detect (Hindi / Hinglish / English)": "auto",
+    "Hindi / Hinglish (hi)": "hi",
+    "English (en)": "en",
+}
 
 # -------------------------------------------------------------
 # SIDEBAR: CLINIC CONTROL PANEL
@@ -110,11 +120,20 @@ with st.sidebar:
     selected_engine = st.radio("Active Inference Mode", engine_options)
 
     selected_ollama_model = None
+    selected_whisper_model = WHISPER_MODELS[0]
+    selected_whisper_lang = "auto"
     selected_cloud_model = "Auto-Fallback (Recommended)"
 
     if "Ollama" in selected_engine:
-        selected_ollama_model = st.selectbox("Local Offline Model", ollama_models)
-        st.success("🔒 Zero-Egress Mode Active (100% Offline)")
+        selected_ollama_model = st.selectbox("Local Clinical LLM", ollama_models)
+        if whisper_ready:
+            selected_whisper_model = st.selectbox("Offline Voice Model (Whisper.cpp)", WHISPER_MODELS)
+            lang_label = st.selectbox("Spoken Consultation Language", list(LANGUAGE_OPTIONS.keys()))
+            selected_whisper_lang = LANGUAGE_OPTIONS[lang_label]
+            st.success("🔒 Zero-Egress Mode Active (100% Offline Voice + Text)")
+        else:
+            st.success("🔒 Zero-Egress Mode Active (100% Offline Text)")
+            st.info("💡 Run `pip install pywhispercpp` locally to enable offline microphone transcription.")
     else:
         selected_cloud_model = st.selectbox(
             "Cloud Model Routing",
@@ -167,10 +186,11 @@ with col_left:
 
     audio_value = None
     with input_mode[0]:
-        if "Ollama" in selected_engine:
-            st.info("Offline Ollama mode processes consultation text locally. Switch to the Text tab to run 100% offline without internet.")
+        if "Ollama" in selected_engine and not whisper_ready:
+            st.info("Install `pywhispercpp` locally to enable 100% offline voice recording, or enter text in the Text tab.")
         else:
-            st.caption("Speak naturally in Hindi, Hinglish, or English:")
+            mode_note = "100% Offline via Whisper.cpp + Ollama" if "Ollama" in selected_engine else "Live Multimodal via Gemini"
+            st.caption(f"Speak naturally in Hindi, Hinglish, or English ({mode_note}):")
             audio_value = st.audio_input("Record Doctor-Patient Consultation")
 
     with input_mode[1]:
@@ -196,20 +216,30 @@ with col_right:
         else:
             start_time = time.time()
             try:
-                with st.spinner("Extracting clinical entities, ABDM FHIR codes, and vernacular slip..."):
-                    if "Ollama" in selected_engine:
-                        if not has_text:
-                            st.error("Please enter a transcript in the Text tab for local Ollama inference.")
+                if "Ollama" in selected_engine:
+                    if has_audio:
+                        if not whisper_ready:
+                            st.error("Offline voice engine (`pywhispercpp`) is not installed.")
                             st.stop()
-                        result, fhir_bundle, used_model = run_with_ollama(
-                            transcript_input,
-                            model_name=selected_ollama_model
-                        )
+                        with st.spinner(f"Stage 1/2: Transcribing speech offline with Whisper ({selected_whisper_model}) & extracting clinical records via {selected_ollama_model}..."):
+                            result, fhir_bundle, used_model = run_offline_voice_pipeline(
+                                audio_bytes=audio_value.getvalue(),
+                                ollama_model=selected_ollama_model,
+                                whisper_model=selected_whisper_model,
+                                language=selected_whisper_lang,
+                            )
                     else:
-                        if not active_gemini_key:
-                            st.error("Server API key is missing. Add GEMINI_API_KEY to .streamlit/secrets.toml and restart.")
-                            st.stop()
-                        audio_bytes = audio_value.getvalue() if has_audio else None
+                        with st.spinner(f"Extracting clinical entities offline via {selected_ollama_model}..."):
+                            result, fhir_bundle, used_model = run_with_ollama(
+                                transcript_input,
+                                model_name=selected_ollama_model
+                            )
+                else:
+                    if not active_gemini_key:
+                        st.error("Server API key is missing. Add GEMINI_API_KEY to .streamlit/secrets.toml and restart.")
+                        st.stop()
+                    audio_bytes = audio_value.getvalue() if has_audio else None
+                    with st.spinner("Extracting clinical entities, ABDM FHIR codes, and vernacular slip..."):
                         try:
                             result, fhir_bundle, used_model = run_with_gemini(
                                 api_key=active_gemini_key,
@@ -218,13 +248,24 @@ with col_right:
                                 preferred_model=selected_cloud_model
                             )
                         except Exception as cloud_err:
-                            # Seamless failover to local Ollama if cloud fails and text is present
-                            if ollama_online and ollama_models and has_text:
-                                st.warning(f"Cloud unreachable—automatically failing over to offline model ({ollama_models[0]}).")
-                                result, fhir_bundle, used_model = run_with_ollama(
-                                    transcript_input,
-                                    model_name=ollama_models[0]
-                                )
+                            # Seamless failover to 100% offline edge stack if cloud fails
+                            if ollama_online and ollama_models:
+                                if has_audio and whisper_ready:
+                                    st.warning("Cloud unreachable—failing over to 100% offline Whisper + Ollama pipeline.")
+                                    result, fhir_bundle, used_model = run_offline_voice_pipeline(
+                                        audio_bytes=audio_bytes,
+                                        ollama_model=ollama_models[0],
+                                        whisper_model=selected_whisper_model,
+                                        language=selected_whisper_lang,
+                                    )
+                                elif has_text:
+                                    st.warning(f"Cloud unreachable—failing over to offline model ({ollama_models[0]}).")
+                                    result, fhir_bundle, used_model = run_with_ollama(
+                                        transcript_input,
+                                        model_name=ollama_models[0]
+                                    )
+                                else:
+                                    raise cloud_err
                             else:
                                 raise cloud_err
 
